@@ -13,6 +13,10 @@ use walkdir::{DirEntry, WalkDir};
 /// Maximum file size that can be read (10 MB).
 const MAX_READ_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Soft token cap for file content returned to the model.
+/// 1 token ≈ 4 chars; 75k tokens × 4 = 300k chars.
+const MAX_CONTENT_CHARS: usize = 300_000;
+
 /// Maximum file size that can be written (10 MB).
 const MAX_WRITE_SIZE: usize = 10 * 1024 * 1024;
 
@@ -218,12 +222,32 @@ pub fn read_file(
     });
     let selected = lines[start_index..end_index].join("\n");
 
+    // Truncate to token cap so large files don't blow up the model's context.
+    let (content, num_lines) = if selected.len() > MAX_CONTENT_CHARS {
+        let truncated = &selected[..MAX_CONTENT_CHARS];
+        // Trim to a clean line boundary.
+        let at = truncated.rfind('\n').unwrap_or(MAX_CONTENT_CHARS);
+        let trimmed = &selected[..at];
+        let shown = trimmed.lines().count();
+        let total = lines.len();
+        let notice = format!(
+            "\n\n[FILE TRUNCATED: showing {shown} of {total} lines (~{} of ~{} estimated tokens). \
+             Use offset/limit parameters to read a specific range, or use grep_search to find relevant sections.]",
+            MAX_CONTENT_CHARS / 4,
+            selected.len() / 4,
+        );
+        (format!("{trimmed}{notice}"), shown)
+    } else {
+        let n = end_index.saturating_sub(start_index);
+        (selected, n)
+    };
+
     Ok(ReadFileOutput {
         kind: String::from("text"),
         file: TextFilePayload {
             file_path: absolute_path.to_string_lossy().into_owned(),
-            content: selected,
-            num_lines: end_index.saturating_sub(start_index),
+            content,
+            num_lines,
             start_line: start_index.saturating_add(1),
             total_lines: lines.len(),
         },
@@ -329,6 +353,9 @@ fn glob_search_impl(
     } else {
         base_dir.join(pattern).to_string_lossy().into_owned()
     };
+    // The glob crate's ** wildcard only matches across `/` separators.
+    // On Windows, normalize backslashes so patterns like `C:\dir\**\*.csv` work correctly.
+    let search_pattern = search_pattern.replace('\\', "/");
 
     // The `glob` crate does not support brace expansion ({a,b,c}).
     // Expand braces into multiple patterns so patterns like
@@ -352,8 +379,11 @@ fn glob_search_impl(
             .filter_entry(|entry| !should_skip_glob_dir(entry));
         for entry in entries.flatten() {
             let candidate = entry.path();
+            // Normalize candidate to forward slashes to match the normalized pattern.
+            let candidate_fwd =
+                PathBuf::from(candidate.to_string_lossy().replace('\\', "/"));
             if entry.file_type().is_file()
-                && compiled.matches_path(candidate)
+                && compiled.matches_path(&candidate_fwd)
                 && seen.insert(candidate.to_path_buf())
             {
                 if let Some(root) = canonical_root.as_deref() {
@@ -647,7 +677,7 @@ fn normalize_path(path: &str) -> io::Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    candidate.canonicalize()
+    Ok(strip_unc_prefix(candidate.canonicalize()?))
 }
 
 fn normalize_path_allow_missing(path: &str) -> io::Result<PathBuf> {
@@ -658,12 +688,13 @@ fn normalize_path_allow_missing(path: &str) -> io::Result<PathBuf> {
     };
 
     if let Ok(canonical) = candidate.canonicalize() {
-        return Ok(canonical);
+        return Ok(strip_unc_prefix(canonical));
     }
 
     if let Some(parent) = candidate.parent() {
         let canonical_parent = parent
             .canonicalize()
+            .map(strip_unc_prefix)
             .unwrap_or_else(|_| parent.to_path_buf());
         if let Some(name) = candidate.file_name() {
             return Ok(canonical_parent.join(name));
@@ -671,6 +702,24 @@ fn normalize_path_allow_missing(path: &str) -> io::Result<PathBuf> {
     }
 
     Ok(candidate)
+}
+
+/// Strip the `\\?\` extended-length path prefix that Windows `canonicalize()`
+/// adds. The prefix causes the `?` character to be mis-parsed as a glob
+/// wildcard, breaking `glob::Pattern` matching on any Windows path.
+#[cfg(windows)]
+fn strip_unc_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(stripped.to_owned())
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_unc_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// Read a file with workspace boundary enforcement.

@@ -1,7 +1,27 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+// Thread-local env vars injected by the host before shell tool execution.
+// Using thread-local (not process-wide) so concurrent sessions on different
+// spawn_blocking threads don't interfere with each other.
+thread_local! {
+    static EXTRA_SHELL_ENV: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+}
+
+/// Set extra env vars that will be inherited by the next shell tool execution
+/// on this thread. Cleared automatically after `with_extra_shell_env` returns.
+pub fn with_extra_shell_env<F, R>(vars: Vec<(String, String)>, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    EXTRA_SHELL_ENV.with(|cell| *cell.borrow_mut() = vars);
+    let result = f();
+    EXTRA_SHELL_ENV.with(|cell| cell.borrow_mut().clear());
+    result
+}
 
 use api::{
     max_tokens_for_model, model_family_identity_for, resolve_model_alias, ApiError,
@@ -12,17 +32,17 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
-    check_freshness, dedupe_superseded_commit_events, edit_file_in_workspace, execute_bash,
-    glob_search_in_workspace, grep_search_in_workspace, load_system_prompt,
+    check_freshness, dedupe_superseded_commit_events, edit_file, execute_bash,
+    glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
-    read_file_in_workspace,
+    read_file,
     summary_compression::compress_summary_text,
     task_registry::TaskRegistry,
     team_cron_registry::{CronRegistry, TeamRegistry},
     worker_boot::{WorkerReadySnapshot, WorkerRegistry, WorkerTaskReceipt},
-    write_file_in_workspace, ApiClient, ApiRequest, AssistantEvent, BashCommandInput,
+    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput,
     BashCommandOutput, BranchFreshness, ConfigLoader, ContentBlock, ConversationMessage,
     ConversationRuntime, GrepSearchInput, LaneCommitProvenance, LaneEvent, LaneEventBlocker,
     LaneEventName, LaneEventStatus, LaneFailureClass, McpDegradedReport, MessageRole,
@@ -2108,31 +2128,24 @@ fn branch_divergence_output(
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_read_file(input: ReadFileInput) -> Result<String, String> {
-    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     to_pretty_json(
-        read_file_in_workspace(&input.path, input.offset, input.limit, &workspace)
-            .map_err(io_to_string)?,
+        read_file(&input.path, input.offset, input.limit).map_err(io_to_string)?,
     )
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_write_file(input: WriteFileInput) -> Result<String, String> {
-    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
-    to_pretty_json(
-        write_file_in_workspace(&input.path, &input.content, &workspace).map_err(io_to_string)?,
-    )
+    to_pretty_json(write_file(&input.path, &input.content).map_err(io_to_string)?)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_edit_file(input: EditFileInput) -> Result<String, String> {
-    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     to_pretty_json(
-        edit_file_in_workspace(
+        edit_file(
             &input.path,
             &input.old_string,
             &input.new_string,
             input.replace_all.unwrap_or(false),
-            &workspace,
         )
         .map_err(io_to_string)?,
     )
@@ -2140,17 +2153,14 @@ fn run_edit_file(input: EditFileInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_glob_search(input: GlobSearchInputValue) -> Result<String, String> {
-    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
     to_pretty_json(
-        glob_search_in_workspace(&input.pattern, input.path.as_deref(), &workspace)
-            .map_err(io_to_string)?,
+        glob_search(&input.pattern, input.path.as_deref()).map_err(io_to_string)?,
     )
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_grep_search(input: GrepSearchInput) -> Result<String, String> {
-    let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
-    to_pretty_json(grep_search_in_workspace(&input, &workspace).map_err(io_to_string)?)
+    to_pretty_json(grep_search(&input).map_err(io_to_string)?)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -6129,11 +6139,18 @@ fn detect_powershell_shell() -> std::io::Result<&'static str> {
 }
 
 fn command_exists(command: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-lc")
-        .arg(format!("command -v {command} >/dev/null 2>&1"))
-        .status()
-        .is_ok_and(|status| status.success())
+    if cfg!(target_os = "windows") {
+        std::process::Command::new("where")
+            .arg(command)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    } else {
+        std::process::Command::new("sh")
+            .arg("-lc")
+            .arg(format!("command -v {command} >/dev/null 2>&1"))
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6144,11 +6161,18 @@ fn execute_shell_command(
     run_in_background: Option<bool>,
 ) -> std::io::Result<runtime::BashCommandOutput> {
     if run_in_background.unwrap_or(false) {
-        let child = std::process::Command::new(shell)
+        let mut bg_cmd = std::process::Command::new(shell);
+        bg_cmd
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")
-            .arg(command)
+            .arg(command);
+        EXTRA_SHELL_ENV.with(|cell| {
+            for (k, v) in cell.borrow().iter() {
+                bg_cmd.env(k, v);
+            }
+        });
+        let child = bg_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -6178,6 +6202,11 @@ fn execute_shell_command(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(command);
+    EXTRA_SHELL_ENV.with(|cell| {
+        for (k, v) in cell.borrow().iter() {
+            process.env(k, v);
+        }
+    });
     process
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

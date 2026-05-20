@@ -1519,7 +1519,11 @@ pub fn read_base_url(config: OpenAiCompatConfig) -> String {
 
 fn chat_completions_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
+    // Strip query string before checking suffix so Azure AOAI full URLs like
+    // https://resource.openai.azure.com/.../chat/completions?api-version=...
+    // are returned unchanged rather than having /chat/completions appended.
+    let path_only = trimmed.split('?').next().unwrap_or(trimmed);
+    if path_only.ends_with("/chat/completions") {
         trimmed.to_string()
     } else {
         format!("{trimmed}/chat/completions")

@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 // Thread-local env vars injected by the host before shell tool execution.
 // Using thread-local (not process-wide) so concurrent sessions on different
@@ -2053,14 +2055,19 @@ fn resolve_main_ref(branch: &str) -> Option<String> {
 }
 
 fn git_ref_exists(reference: &str) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", reference])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--verify", "--quiet", reference]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    cmd.output().is_ok_and(|output| output.status.success())
 }
 
 fn git_stdout(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -4577,10 +4584,11 @@ fn extract_commit_sha(result: &str) -> Option<String> {
 }
 
 fn current_git_branch() -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    let output = cmd.output().ok()?;
     output
         .status
         .success()
@@ -5723,6 +5731,8 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    process.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
     let output = if let Some(timeout_ms) = input.timeout_ms {
         let mut child = process.spawn().map_err(|error| error.to_string())?;
@@ -6140,10 +6150,11 @@ fn detect_powershell_shell() -> std::io::Result<&'static str> {
 
 fn command_exists(command: &str) -> bool {
     if cfg!(target_os = "windows") {
-        std::process::Command::new("where")
-            .arg(command)
-            .output()
-            .is_ok_and(|output| output.status.success())
+        let mut cmd = std::process::Command::new("where");
+        cmd.arg(command);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd.output().is_ok_and(|output| output.status.success())
     } else {
         std::process::Command::new("sh")
             .arg("-lc")
@@ -6172,6 +6183,8 @@ fn execute_shell_command(
                 bg_cmd.env(k, v);
             }
         });
+        #[cfg(target_os = "windows")]
+        bg_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let child = bg_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -6210,6 +6223,8 @@ fn execute_shell_command(
     process
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    process.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
     if let Some(timeout_ms) = timeout {
         let mut child = process.spawn()?;

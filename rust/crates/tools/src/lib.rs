@@ -416,7 +416,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "bash",
-            description: "Execute a shell command in the current workspace.",
+            description: "Execute shell commands. Do NOT use to read or write files — use read_file, write_file, and edit_file instead. Reserve bash for running processes, scripts, and tasks that have no dedicated tool.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -437,13 +437,21 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_file",
-            description: "Read a text file from the workspace.",
+            description: "Read a text file from the workspace. Large files are automatically truncated with a message telling you the next offset to use. Use `offset` and `limit` to paginate.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-indexed line number to start reading from. Use to paginate — e.g. offset: 200 starts at line 201."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of lines to return. Omit to read to end of file (or truncation limit)."
+                    }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -742,7 +750,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "PowerShell",
-            description: "Execute a PowerShell command with optional timeout.",
+            description: "Execute a PowerShell command with optional timeout. Do NOT use to read or write files — use read_file, write_file, and edit_file instead. Reserve PowerShell for running processes, API calls, and tasks that have no dedicated tool.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

@@ -288,6 +288,24 @@ pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
     })
 }
 
+/// Find ~4 lines of actual file content around the first line of `old_string` (trim-matched).
+/// Returned when edit_file fails so the agent has the exact text to copy.
+fn edit_context_snippet(file_content: &str, old_string: &str) -> Option<String> {
+    let norm = file_content.replace("\r\n", "\n");
+    let norm_old = old_string.replace("\r\n", "\n");
+    let first_line = norm_old.lines().find(|l| !l.trim().is_empty())?;
+    let first_trimmed = first_line.trim();
+    let lines: Vec<&str> = norm.lines().collect();
+    let idx = lines
+        .iter()
+        .position(|l| l.trim() == first_trimmed)
+        .or_else(|| lines.iter().position(|l| l.trim().contains(first_trimmed)))?;
+    let old_line_count = norm_old.lines().count();
+    let start = idx.saturating_sub(3);
+    let end = (idx + old_line_count + 3).min(lines.len());
+    Some(lines[start..end].join("\n"))
+}
+
 /// Performs an in-file string replacement and returns patch metadata.
 pub fn edit_file(
     path: &str,
@@ -303,10 +321,78 @@ pub fn edit_file(
             "old_string and new_string must differ",
         ));
     }
-    if !original_file.contains(old_string) {
+
+    // Try direct match first.
+    let direct_count = original_file.matches(old_string).count();
+    if direct_count == 0 {
+        // Fallback 1: CRLF → LF normalization (read_file strips \r; files may have \r\n).
+        let norm_content = original_file.replace("\r\n", "\n");
+        let norm_old = old_string.replace("\r\n", "\n");
+        let norm_count = norm_content.matches(norm_old.as_str()).count();
+        if norm_count == 1 {
+            let updated = if replace_all {
+                norm_content.replace(norm_old.as_str(), new_string)
+            } else {
+                norm_content.replacen(norm_old.as_str(), new_string, 1)
+            };
+            fs::write(&absolute_path, &updated)?;
+            return Ok(EditFileOutput {
+                file_path: absolute_path.to_string_lossy().into_owned(),
+                old_string: old_string.to_owned(),
+                new_string: new_string.to_owned(),
+                original_file: original_file.clone(),
+                structured_patch: make_patch(&original_file, &updated),
+                user_modified: false,
+                replace_all,
+                git_diff: None,
+            });
+        }
+        // Fallback 2: trailing-whitespace normalization.
+        if norm_count == 0 {
+            let ws_norm = |s: &str| -> String {
+                s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+            };
+            let ws_content = ws_norm(&original_file);
+            let ws_old = ws_norm(old_string);
+            let ws_count = ws_content.matches(ws_old.as_str()).count();
+            if ws_count == 1 {
+                let updated = ws_content.replacen(ws_old.as_str(), new_string, 1);
+                fs::write(&absolute_path, &updated)?;
+                return Ok(EditFileOutput {
+                    file_path: absolute_path.to_string_lossy().into_owned(),
+                    old_string: old_string.to_owned(),
+                    new_string: new_string.to_owned(),
+                    original_file: original_file.clone(),
+                    structured_patch: make_patch(&original_file, &updated),
+                    user_modified: false,
+                    replace_all,
+                    git_diff: None,
+                });
+            }
+        }
+        let context_hint = edit_context_snippet(&original_file, old_string)
+            .map(|s| {
+                format!(
+                    "\n\nActual file content around the target (copy verbatim as old_string):\n{s}"
+                )
+            })
+            .unwrap_or_default();
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "old_string not found in file",
+            format!(
+                "old_string not found in file. \
+                 STOP — do not guess a new old_string. \
+                 Use the actual content below.{context_hint}"
+            ),
+        ));
+    }
+    if direct_count > 1 && !replace_all {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "old_string appears {direct_count} times in file. \
+                 Provide more surrounding context to make it unique."
+            ),
         ));
     }
 

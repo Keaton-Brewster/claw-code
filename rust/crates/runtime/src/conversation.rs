@@ -557,9 +557,19 @@ where
     }
 
     fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
-        if self.usage_tracker.cumulative_usage().input_tokens
-            < self.auto_compaction_input_tokens_threshold
-        {
+        // Compare the threshold against the LAST API call's token count — the
+        // actual size of the context as most recently sent (cache read/creation
+        // tokens are part of the prompt on cache-aware providers). The cumulative
+        // sum re-counts the entire context once per iteration, so a modest
+        // session with a handful of tool calls crossed the threshold within a
+        // single turn and compacted a conversation that was nowhere near the
+        // context limit.
+        let last = self.usage_tracker.current_turn_usage();
+        let context_tokens = last
+            .input_tokens
+            .saturating_add(last.cache_read_input_tokens)
+            .saturating_add(last.cache_creation_input_tokens);
+        if context_tokens < self.auto_compaction_input_tokens_threshold {
             return None;
         }
 
@@ -1517,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_compacts_when_cumulative_input_threshold_is_crossed() {
+    fn auto_compacts_when_context_size_crosses_threshold() {
         struct SimpleApi;
         impl ApiClient for SimpleApi {
             fn stream(
@@ -1569,6 +1579,71 @@ mod tests {
             })
         );
         assert_eq!(runtime.session().messages[0].role, MessageRole::System);
+    }
+
+    #[test]
+    fn does_not_auto_compact_on_cumulative_usage_across_iterations() {
+        // Regression: the trigger previously summed input tokens across every
+        // iteration of the turn. Each iteration re-sends the whole context, so
+        // a ~60k context with one tool round-trip reported 120k "cumulative"
+        // and compacted a session that was nowhere near the context limit.
+        struct TwoStepApi {
+            call_count: usize,
+        }
+        impl ApiClient for TwoStepApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.call_count += 1;
+                if self.call_count == 1 {
+                    Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "noop".to_string(),
+                            input: String::new(),
+                        },
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 60_000,
+                            output_tokens: 4,
+                            cache_creation_input_tokens: 0,
+                            cache_read_input_tokens: 0,
+                        }),
+                        AssistantEvent::MessageStop,
+                    ])
+                } else {
+                    Ok(vec![
+                        AssistantEvent::TextDelta("done".to_string()),
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 60_000,
+                            output_tokens: 4,
+                            cache_creation_input_tokens: 0,
+                            cache_read_input_tokens: 0,
+                        }),
+                        AssistantEvent::MessageStop,
+                    ])
+                }
+            }
+        }
+
+        let tool_executor =
+            StaticToolExecutor::new().register("noop", |_input| Ok("ok".to_string()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoStepApi { call_count: 0 },
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000);
+
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
+
+        assert_eq!(summary.iterations, 2);
+        assert_eq!(summary.usage.input_tokens, 120_000); // cumulative, for display
+        assert_eq!(summary.auto_compaction, None); // live context peaked at 60k
     }
 
     #[test]

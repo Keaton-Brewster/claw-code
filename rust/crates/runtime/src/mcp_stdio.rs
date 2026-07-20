@@ -1425,7 +1425,8 @@ fn default_initialize_params() -> McpInitializeParams {
     }
 }
 
-#[cfg(test)]
+// These tests spawn sh/python fixture scripts and chmod them — Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;

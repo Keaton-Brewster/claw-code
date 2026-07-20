@@ -310,7 +310,8 @@ impl McpToolRegistry {
     }
 }
 
-#[cfg(test)]
+// These tests spawn python fixture scripts and chmod them — Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;

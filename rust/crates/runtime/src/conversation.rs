@@ -342,6 +342,7 @@ where
         let mut tool_results = Vec::new();
         let mut prompt_cache_events = Vec::new();
         let mut iterations = 0;
+        let mut auto_compaction = None;
 
         loop {
             iterations += 1;
@@ -501,9 +502,31 @@ where
                 self.record_tool_finished(iterations, &result_message);
                 tool_results.push(result_message);
             }
+
+            // Check for compaction at the end of every iteration, not just once
+            // after the loop naturally ends. A single turn can run dozens of
+            // tool-call iterations without the model ever stopping to produce a
+            // text-only response — the ONLY other place this was checked — so a
+            // long, uninterrupted tool-call chain could sail straight past
+            // auto_compaction_input_tokens_threshold with no chance to intervene
+            // until the provider itself started rejecting the oversized request.
+            //
+            // (Re-added 2026-07-21 after an earlier revert: on the prior attempt
+            // the turn had already grown to ~150 messages before crossing the
+            // threshold for the first time, and compact_session's summarization
+            // pass over that much accumulated content took several minutes.
+            // Checking every iteration means compaction now runs against a much
+            // smaller session the moment the threshold is first crossed, instead
+            // of accumulating further — the fix stands; only the threshold
+            // value, unchanged here, controls how large that session gets.)
+            if let Some(event) = self.maybe_auto_compact() {
+                auto_compaction = Some(event);
+            }
         }
 
-        let auto_compaction = self.maybe_auto_compact();
+        if let Some(event) = self.maybe_auto_compact() {
+            auto_compaction = Some(event);
+        }
 
         let summary = TurnSummary {
             assistant_messages,

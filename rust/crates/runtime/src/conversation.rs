@@ -18,6 +18,12 @@ use crate::usage::{TokenUsage, UsageTracker};
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
 const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS";
 
+/// Default ceiling on text bytes held in `Session::messages` before compaction
+/// fires regardless of reported token counts. Well above a normal session (the
+/// token threshold trips long first), so this only catches the case the token
+/// check structurally cannot see — see `maybe_auto_compact`.
+const DEFAULT_RESIDENT_BYTES_THRESHOLD: usize = 8 * 1024 * 1024;
+
 /// Fully assembled request payload sent to the upstream model client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequest {
@@ -137,6 +143,7 @@ pub struct ConversationRuntime<C, T> {
     usage_tracker: UsageTracker,
     hook_runner: HookRunner,
     auto_compaction_input_tokens_threshold: u32,
+    auto_compaction_resident_bytes_threshold: usize,
     hook_abort_signal: HookAbortSignal,
     hook_progress_reporter: Option<Box<dyn HookProgressReporter>>,
     session_tracer: Option<SessionTracer>,
@@ -186,6 +193,7 @@ where
             usage_tracker,
             hook_runner: HookRunner::from_feature_config(feature_config),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env(),
+            auto_compaction_resident_bytes_threshold: DEFAULT_RESIDENT_BYTES_THRESHOLD,
             hook_abort_signal: HookAbortSignal::default(),
             hook_progress_reporter: None,
             session_tracer: None,
@@ -201,6 +209,15 @@ where
     #[must_use]
     pub fn with_auto_compaction_input_tokens_threshold(mut self, threshold: u32) -> Self {
         self.auto_compaction_input_tokens_threshold = threshold;
+        self
+    }
+
+    /// Second, independent auto-compaction trigger: total bytes held in
+    /// `session.messages`. See `maybe_auto_compact` for why the token threshold
+    /// alone is not sufficient.
+    #[must_use]
+    pub fn with_auto_compaction_resident_bytes_threshold(mut self, threshold: usize) -> Self {
+        self.auto_compaction_resident_bytes_threshold = threshold;
         self
     }
 
@@ -579,6 +596,30 @@ where
         self.session
     }
 
+    /// Approximate bytes of text held in a session's messages. Counts the string
+    /// payloads only — struct overhead is noise next to tool outputs, which are
+    /// what actually make a session large.
+    fn estimate_session_bytes(session: &Session) -> usize {
+        session
+            .messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.len(),
+                ContentBlock::Thinking { thinking, signature } => {
+                    thinking.len() + signature.as_ref().map_or(0, String::len)
+                }
+                ContentBlock::ToolUse { id, name, input } => id.len() + name.len() + input.len(),
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    tool_name,
+                    output,
+                    ..
+                } => tool_use_id.len() + tool_name.len() + output.len(),
+            })
+            .sum()
+    }
+
     fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
         // Compare the threshold against the LAST API call's token count — the
         // actual size of the context as most recently sent (cache read/creation
@@ -592,7 +633,22 @@ where
             .input_tokens
             .saturating_add(last.cache_read_input_tokens)
             .saturating_add(last.cache_creation_input_tokens);
-        if context_tokens < self.auto_compaction_input_tokens_threshold {
+        let over_tokens = context_tokens >= self.auto_compaction_input_tokens_threshold;
+
+        // Second, independent trigger: how much the session actually HOLDS.
+        //
+        // The token check above measures the last request as *sent*, and callers
+        // trim what they send — the Tenan client cuts non-recent tool results to
+        // ~1.5k chars and windows them. So reported prompt tokens can sit well
+        // under the threshold while `session.messages` keeps every byte every
+        // tool ever produced, and a long tool-heavy turn could run to its
+        // iteration cap holding hundreds of MB without ever compacting. It also
+        // covers providers that under-report `input_tokens` (a `message_delta`
+        // that omits it leaves the count at 0, disabling the check entirely).
+        let resident_bytes = Self::estimate_session_bytes(&self.session);
+        let over_resident = resident_bytes >= self.auto_compaction_resident_bytes_threshold;
+
+        if !over_tokens && !over_resident {
             return None;
         }
 
@@ -880,7 +936,7 @@ mod tests {
         PermissionRequest,
     };
     use crate::prompt::{ProjectContext, SystemPromptBuilder};
-    use crate::session::{ContentBlock, MessageRole, Session};
+    use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
     use crate::usage::TokenUsage;
     use crate::ToolError;
     use std::fs;
@@ -1667,6 +1723,101 @@ mod tests {
         assert_eq!(summary.iterations, 2);
         assert_eq!(summary.usage.input_tokens, 120_000); // cumulative, for display
         assert_eq!(summary.auto_compaction, None); // live context peaked at 60k
+    }
+
+    /// The token check reads the LAST request's reported prompt size, which
+    /// callers trim before sending. A provider that under-reports (or a caller
+    /// that windows tool results) therefore keeps `input_tokens` small while the
+    /// session itself grows without bound — this is the trigger that catches it.
+    #[test]
+    fn auto_compacts_on_resident_bytes_even_when_reported_tokens_stay_low() {
+        struct TinyUsageApi;
+        impl ApiClient for TinyUsageApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 1, // nowhere near the token threshold
+                        output_tokens: 1,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    }),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        // Seed a session holding far more text than it is reporting.
+        let mut session = Session::new();
+        for _ in 0..8 {
+            session.messages.push(ConversationMessage {
+                role: MessageRole::User,
+                blocks: vec![ContentBlock::Text {
+                    text: "x".repeat(4096),
+                }],
+                usage: None,
+            });
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            session,
+            TinyUsageApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_auto_compaction_resident_bytes_threshold(16 * 1024);
+
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
+
+        assert!(
+            summary.auto_compaction.is_some(),
+            "resident-byte threshold should compact despite input_tokens == 1"
+        );
+    }
+
+    #[test]
+    fn resident_bytes_threshold_does_not_fire_on_a_small_session() {
+        struct TinyUsageApi;
+        impl ApiClient for TinyUsageApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    }),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TinyUsageApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_auto_compaction_resident_bytes_threshold(16 * 1024);
+
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
+
+        assert_eq!(summary.auto_compaction, None);
     }
 
     #[test]

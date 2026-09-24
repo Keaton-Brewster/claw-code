@@ -67,6 +67,20 @@ pub trait ApiClient {
 /// Trait implemented by tool dispatchers that execute model-requested tools.
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
+
+    /// Like [`execute`](Self::execute), but also receives the model-assigned
+    /// `tool_use_id` of the call being run. The runtime always dispatches
+    /// through this method; executors that need to correlate a result with
+    /// the call that produced it (e.g. to route UI events) override it, and
+    /// everyone else gets the default, which ignores the id.
+    fn execute_with_id(
+        &mut self,
+        _tool_use_id: &str,
+        tool_name: &str,
+        input: &str,
+    ) -> Result<String, ToolError> {
+        self.execute(tool_name, input)
+    }
 }
 
 /// Error returned when a tool invocation fails locally.
@@ -470,7 +484,11 @@ where
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
                         let (mut output, mut is_error) =
-                            match self.tool_executor.execute(&tool_name, &effective_input) {
+                            match self.tool_executor.execute_with_id(
+                                &tool_use_id,
+                                &tool_name,
+                                &effective_input,
+                            ) {
                                 Ok(output) => (output, false),
                                 Err(error) => (error.to_string(), true),
                             };
@@ -1354,6 +1372,82 @@ mod tests {
         assert!(
             output.contains("post hook ran"),
             "tool output missing post hook feedback: {output:?}"
+        );
+    }
+
+    /// The runtime must hand each call's own `tool_use_id` to the executor, in
+    /// the order the model emitted the calls, so executors can correlate
+    /// results without keeping a parallel queue of ids.
+    #[test]
+    fn executor_receives_each_tool_use_id_in_order() {
+        struct TwoToolsApiClient {
+            calls: usize,
+        }
+
+        impl ApiClient for TwoToolsApiClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "call-a".to_string(),
+                            name: "echo".to_string(),
+                            input: "first".to_string(),
+                        },
+                        AssistantEvent::ToolUse {
+                            id: "call-b".to_string(),
+                            name: "echo".to_string(),
+                            input: "second".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]),
+                    _ => Ok(vec![
+                        AssistantEvent::TextDelta("done".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]),
+                }
+            }
+        }
+
+        struct RecordingExecutor {
+            seen: std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>,
+        }
+
+        impl ToolExecutor for RecordingExecutor {
+            fn execute(&mut self, _tool_name: &str, _input: &str) -> Result<String, ToolError> {
+                panic!("runtime must dispatch through execute_with_id");
+            }
+
+            fn execute_with_id(
+                &mut self,
+                tool_use_id: &str,
+                _tool_name: &str,
+                input: &str,
+            ) -> Result<String, ToolError> {
+                self.seen
+                    .borrow_mut()
+                    .push((tool_use_id.to_string(), input.to_string()));
+                Ok(input.to_string())
+            }
+        }
+
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoToolsApiClient { calls: 0 },
+            RecordingExecutor { seen: seen.clone() },
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        runtime.run_turn("go", None).expect("tool loop succeeds");
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                ("call-a".to_string(), "first".to_string()),
+                ("call-b".to_string(), "second".to_string()),
+            ]
         );
     }
 

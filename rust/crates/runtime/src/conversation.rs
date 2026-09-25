@@ -81,6 +81,45 @@ pub trait ToolExecutor {
     ) -> Result<String, ToolError> {
         self.execute(tool_name, input)
     }
+
+    /// Whether this call may run at the same time as its neighbours. The
+    /// runtime hands a run of two or more consecutive safe calls to
+    /// [`execute_batch`](Self::execute_batch) instead of running them one by
+    /// one; any call that isn't safe ends the run, so later calls still see
+    /// its effects. Only calls whose side effects no sibling could observe
+    /// (reads) should say yes. Defaults to `false`: an executor that doesn't
+    /// opt in keeps strictly sequential execution.
+    fn is_concurrency_safe(&self, _tool_name: &str, _input: &str) -> bool {
+        false
+    }
+
+    /// Run calls that each passed [`is_concurrency_safe`](Self::is_concurrency_safe).
+    /// Must return one result per call, in the order given; whether and how
+    /// they overlap is up to the executor. The default runs them in sequence.
+    fn execute_batch(&mut self, calls: &[ToolCall]) -> Vec<Result<String, ToolError>> {
+        calls
+            .iter()
+            .map(|call| self.execute_with_id(&call.tool_use_id, &call.tool_name, &call.input))
+            .collect()
+    }
+}
+
+/// One call in a batch handed to [`ToolExecutor::execute_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub input: String,
+}
+
+/// A model-issued tool call that has been through its pre-tool hook and the
+/// permission check: ready to run, or already refused.
+struct PreparedToolUse {
+    tool_use_id: String,
+    tool_name: String,
+    effective_input: String,
+    pre_hook_result: HookRunResult,
+    outcome: PermissionOutcome,
 }
 
 /// Error returned when a tool invocation fails locally.
@@ -345,6 +384,205 @@ where
         }
     }
 
+    /// Run a call's pre-tool hook and permission check, without executing it.
+    fn prepare_tool_use(
+        &mut self,
+        tool_use_id: &str,
+        tool_name: &str,
+        input: &str,
+        prompter: &mut Option<&mut dyn PermissionPrompter>,
+    ) -> PreparedToolUse {
+        let pre_hook_result = self.run_pre_tool_use_hook(tool_name, input);
+        let effective_input = pre_hook_result
+            .updated_input()
+            .map_or_else(|| input.to_owned(), ToOwned::to_owned);
+        let permission_context = PermissionContext::new(
+            pre_hook_result.permission_override(),
+            pre_hook_result.permission_reason().map(ToOwned::to_owned),
+        );
+
+        let outcome = if pre_hook_result.is_cancelled() {
+            PermissionOutcome::Deny {
+                reason: format_hook_message(
+                    &pre_hook_result,
+                    &format!("PreToolUse hook cancelled tool `{tool_name}`"),
+                ),
+            }
+        } else if pre_hook_result.is_failed() {
+            PermissionOutcome::Deny {
+                reason: format_hook_message(
+                    &pre_hook_result,
+                    &format!("PreToolUse hook failed for tool `{tool_name}`"),
+                ),
+            }
+        } else if pre_hook_result.is_denied() {
+            PermissionOutcome::Deny {
+                reason: format_hook_message(
+                    &pre_hook_result,
+                    &format!("PreToolUse hook denied tool `{tool_name}`"),
+                ),
+            }
+        } else if let Some(prompt) = prompter.as_mut() {
+            self.permission_policy.authorize_with_context(
+                tool_name,
+                &effective_input,
+                &permission_context,
+                Some(*prompt),
+            )
+        } else {
+            self.permission_policy.authorize_with_context(
+                tool_name,
+                &effective_input,
+                &permission_context,
+                None,
+            )
+        };
+
+        PreparedToolUse {
+            tool_use_id: tool_use_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            effective_input,
+            pre_hook_result,
+            outcome,
+        }
+    }
+
+    /// Execute one prepared call (or report its refusal) as a result message.
+    fn run_prepared(&mut self, iteration: usize, prepared: PreparedToolUse) -> ConversationMessage {
+        let PreparedToolUse {
+            tool_use_id,
+            tool_name,
+            effective_input,
+            pre_hook_result,
+            outcome,
+        } = prepared;
+        match outcome {
+            PermissionOutcome::Allow => {
+                self.record_tool_started(iteration, &tool_name);
+                let result =
+                    self.tool_executor
+                        .execute_with_id(&tool_use_id, &tool_name, &effective_input);
+                self.finish_tool_use(
+                    tool_use_id,
+                    tool_name,
+                    &effective_input,
+                    &pre_hook_result,
+                    result,
+                )
+            }
+            PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
+                tool_use_id,
+                tool_name,
+                merge_hook_feedback(pre_hook_result.messages(), reason, true),
+                true,
+            ),
+        }
+    }
+
+    /// Execute the allowed calls of a concurrency-safe run through
+    /// `execute_batch`, returning every call's result message in model order.
+    fn run_prepared_batch(
+        &mut self,
+        iteration: usize,
+        prepared: Vec<PreparedToolUse>,
+    ) -> Vec<ConversationMessage> {
+        let calls: Vec<ToolCall> = prepared
+            .iter()
+            .filter(|p| matches!(p.outcome, PermissionOutcome::Allow))
+            .map(|p| ToolCall {
+                tool_use_id: p.tool_use_id.clone(),
+                tool_name: p.tool_name.clone(),
+                input: p.effective_input.clone(),
+            })
+            .collect();
+        for call in &calls {
+            self.record_tool_started(iteration, &call.tool_name);
+        }
+        let mut results = self.tool_executor.execute_batch(&calls).into_iter();
+
+        let mut messages = Vec::with_capacity(prepared.len());
+        for PreparedToolUse {
+            tool_use_id,
+            tool_name,
+            effective_input,
+            pre_hook_result,
+            outcome,
+        } in prepared
+        {
+            let message = match outcome {
+                PermissionOutcome::Allow => {
+                    // An executor that returns too few results must not shift
+                    // one call's output onto another; the missing ones fail.
+                    let result = results.next().unwrap_or_else(|| {
+                        Err(ToolError::new(
+                            "tool executor returned no result for this call",
+                        ))
+                    });
+                    self.finish_tool_use(
+                        tool_use_id,
+                        tool_name,
+                        &effective_input,
+                        &pre_hook_result,
+                        result,
+                    )
+                }
+                PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
+                    tool_use_id,
+                    tool_name,
+                    merge_hook_feedback(pre_hook_result.messages(), reason, true),
+                    true,
+                ),
+            };
+            messages.push(message);
+        }
+        messages
+    }
+
+    /// Run the post-tool hook over an executed call's result.
+    fn finish_tool_use(
+        &mut self,
+        tool_use_id: String,
+        tool_name: String,
+        effective_input: &str,
+        pre_hook_result: &HookRunResult,
+        result: Result<String, ToolError>,
+    ) -> ConversationMessage {
+        let (mut output, mut is_error) = match result {
+            Ok(output) => (output, false),
+            Err(error) => (error.to_string(), true),
+        };
+        output = merge_hook_feedback(pre_hook_result.messages(), output, false);
+
+        let post_hook_result = if is_error {
+            self.run_post_tool_use_failure_hook(&tool_name, effective_input, &output)
+        } else {
+            self.run_post_tool_use_hook(&tool_name, effective_input, &output, false)
+        };
+        let post_hook_blocked = post_hook_result.is_denied()
+            || post_hook_result.is_failed()
+            || post_hook_result.is_cancelled();
+        if post_hook_blocked {
+            is_error = true;
+        }
+        output = merge_hook_feedback(post_hook_result.messages(), output, post_hook_blocked);
+
+        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+    }
+
+    fn push_tool_result(
+        &mut self,
+        iteration: usize,
+        result_message: ConversationMessage,
+        tool_results: &mut Vec<ConversationMessage>,
+    ) -> Result<(), RuntimeError> {
+        self.session
+            .push_message(result_message.clone())
+            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        self.record_tool_finished(iteration, &result_message);
+        tool_results.push(result_message);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn run_turn(
         &mut self,
@@ -433,109 +671,49 @@ where
                 break;
             }
 
-            for (tool_use_id, tool_name, input) in pending_tool_uses {
-                let pre_hook_result = self.run_pre_tool_use_hook(&tool_name, &input);
-                let effective_input = pre_hook_result
-                    .updated_input()
-                    .map_or_else(|| input.clone(), ToOwned::to_owned);
-                let permission_context = PermissionContext::new(
-                    pre_hook_result.permission_override(),
-                    pre_hook_result.permission_reason().map(ToOwned::to_owned),
-                );
+            let mut next = 0;
+            while next < pending_tool_uses.len() {
+                // A run of consecutive calls the executor says may overlap (at
+                // least one call, so an unsafe call forms a run of its own).
+                let run_len = pending_tool_uses[next..]
+                    .iter()
+                    .take_while(|(_, name, input)| {
+                        self.tool_executor.is_concurrency_safe(name, input)
+                    })
+                    .count()
+                    .max(1);
+                let run = &pending_tool_uses[next..next + run_len];
+                next += run_len;
 
-                let permission_outcome = if pre_hook_result.is_cancelled() {
-                    PermissionOutcome::Deny {
-                        reason: format_hook_message(
-                            &pre_hook_result,
-                            &format!("PreToolUse hook cancelled tool `{tool_name}`"),
-                        ),
+                let prepared: Vec<PreparedToolUse> = run
+                    .iter()
+                    .map(|(id, name, input)| self.prepare_tool_use(id, name, input, &mut prompter))
+                    .collect();
+
+                // A pre-tool hook may have rewritten an input into something
+                // that is no longer safe to overlap; then the run goes one by one.
+                let allowed = prepared
+                    .iter()
+                    .filter(|p| matches!(p.outcome, PermissionOutcome::Allow))
+                    .count();
+                let batchable = allowed > 1
+                    && prepared.iter().all(|p| {
+                        !matches!(p.outcome, PermissionOutcome::Allow)
+                            || self
+                                .tool_executor
+                                .is_concurrency_safe(&p.tool_name, &p.effective_input)
+                    });
+
+                if batchable {
+                    for result_message in self.run_prepared_batch(iterations, prepared) {
+                        self.push_tool_result(iterations, result_message, &mut tool_results)?;
                     }
-                } else if pre_hook_result.is_failed() {
-                    PermissionOutcome::Deny {
-                        reason: format_hook_message(
-                            &pre_hook_result,
-                            &format!("PreToolUse hook failed for tool `{tool_name}`"),
-                        ),
-                    }
-                } else if pre_hook_result.is_denied() {
-                    PermissionOutcome::Deny {
-                        reason: format_hook_message(
-                            &pre_hook_result,
-                            &format!("PreToolUse hook denied tool `{tool_name}`"),
-                        ),
-                    }
-                } else if let Some(prompt) = prompter.as_mut() {
-                    self.permission_policy.authorize_with_context(
-                        &tool_name,
-                        &effective_input,
-                        &permission_context,
-                        Some(*prompt),
-                    )
                 } else {
-                    self.permission_policy.authorize_with_context(
-                        &tool_name,
-                        &effective_input,
-                        &permission_context,
-                        None,
-                    )
-                };
-
-                let result_message = match permission_outcome {
-                    PermissionOutcome::Allow => {
-                        self.record_tool_started(iterations, &tool_name);
-                        let (mut output, mut is_error) =
-                            match self.tool_executor.execute_with_id(
-                                &tool_use_id,
-                                &tool_name,
-                                &effective_input,
-                            ) {
-                                Ok(output) => (output, false),
-                                Err(error) => (error.to_string(), true),
-                            };
-                        output = merge_hook_feedback(pre_hook_result.messages(), output, false);
-
-                        let post_hook_result = if is_error {
-                            self.run_post_tool_use_failure_hook(
-                                &tool_name,
-                                &effective_input,
-                                &output,
-                            )
-                        } else {
-                            self.run_post_tool_use_hook(
-                                &tool_name,
-                                &effective_input,
-                                &output,
-                                false,
-                            )
-                        };
-                        if post_hook_result.is_denied()
-                            || post_hook_result.is_failed()
-                            || post_hook_result.is_cancelled()
-                        {
-                            is_error = true;
-                        }
-                        output = merge_hook_feedback(
-                            post_hook_result.messages(),
-                            output,
-                            post_hook_result.is_denied()
-                                || post_hook_result.is_failed()
-                                || post_hook_result.is_cancelled(),
-                        );
-
-                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                    for p in prepared {
+                        let result_message = self.run_prepared(iterations, p);
+                        self.push_tool_result(iterations, result_message, &mut tool_results)?;
                     }
-                    PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
-                        tool_use_id,
-                        tool_name,
-                        merge_hook_feedback(pre_hook_result.messages(), reason, true),
-                        true,
-                    ),
-                };
-                self.session
-                    .push_message(result_message.clone())
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
-                self.record_tool_finished(iterations, &result_message);
-                tool_results.push(result_message);
+                }
             }
 
             // Check for compaction at the end of every iteration, not just once
@@ -624,9 +802,10 @@ where
             .flat_map(|m| m.blocks.iter())
             .map(|block| match block {
                 ContentBlock::Text { text } => text.len(),
-                ContentBlock::Thinking { thinking, signature } => {
-                    thinking.len() + signature.as_ref().map_or(0, String::len)
-                }
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                } => thinking.len() + signature.as_ref().map_or(0, String::len),
                 ContentBlock::ToolUse { id, name, input } => id.len() + name.len() + input.len(),
                 ContentBlock::ToolResult {
                     tool_use_id,
@@ -945,7 +1124,7 @@ mod tests {
     use super::{
         build_assistant_message, parse_auto_compaction_threshold, ApiClient, ApiRequest,
         AssistantEvent, AutoCompactionEvent, ConversationRuntime, PromptCacheEvent, RuntimeError,
-        StaticToolExecutor, ToolExecutor, DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
+        StaticToolExecutor, ToolCall, ToolExecutor, DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
     };
     use crate::compact::CompactionConfig;
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
@@ -1385,7 +1564,10 @@ mod tests {
         }
 
         impl ApiClient for TwoToolsApiClient {
-            fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
                 self.calls += 1;
                 match self.calls {
                     1 => Ok(vec![
@@ -1449,6 +1631,172 @@ mod tests {
                 ("call-b".to_string(), "second".to_string()),
             ]
         );
+    }
+
+    /// Replays a fixed batch of tool calls once, then ends the turn.
+    struct ScriptedCallsApiClient {
+        calls: Vec<(&'static str, &'static str)>,
+        sent: bool,
+    }
+
+    impl ApiClient for ScriptedCallsApiClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if self.sent {
+                return Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            self.sent = true;
+            let mut events: Vec<AssistantEvent> = self
+                .calls
+                .iter()
+                .map(|(id, name)| AssistantEvent::ToolUse {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    input: format!("{id}-input"),
+                })
+                .collect();
+            events.push(AssistantEvent::MessageStop);
+            Ok(events)
+        }
+    }
+
+    /// Treats `read`/`blocked` as concurrency-safe and logs how each call was
+    /// dispatched: `batch:a,b` or `one:c`.
+    struct BatchLoggingExecutor {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        /// Results `execute_batch` drops off the end, to exercise the
+        /// runtime's guard against a short result list.
+        drop_from_batch: usize,
+    }
+
+    impl ToolExecutor for BatchLoggingExecutor {
+        fn execute(&mut self, _tool_name: &str, _input: &str) -> Result<String, ToolError> {
+            panic!("runtime must dispatch through execute_with_id or execute_batch");
+        }
+
+        fn execute_with_id(
+            &mut self,
+            tool_use_id: &str,
+            _tool_name: &str,
+            input: &str,
+        ) -> Result<String, ToolError> {
+            self.log.borrow_mut().push(format!("one:{tool_use_id}"));
+            Ok(format!("out:{input}"))
+        }
+
+        fn is_concurrency_safe(&self, tool_name: &str, _input: &str) -> bool {
+            matches!(tool_name, "read" | "blocked")
+        }
+
+        fn execute_batch(&mut self, calls: &[ToolCall]) -> Vec<Result<String, ToolError>> {
+            let ids: Vec<&str> = calls.iter().map(|c| c.tool_use_id.as_str()).collect();
+            self.log
+                .borrow_mut()
+                .push(format!("batch:{}", ids.join(",")));
+            let keep = calls.len().saturating_sub(self.drop_from_batch);
+            calls[..keep]
+                .iter()
+                .map(|c| Ok(format!("out:{}", c.input)))
+                .collect()
+        }
+    }
+
+    fn run_scripted_batch(
+        calls: Vec<(&'static str, &'static str)>,
+        drop_from_batch: usize,
+    ) -> (Vec<String>, Vec<(String, String, bool)>) {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ScriptedCallsApiClient { calls, sent: false },
+            BatchLoggingExecutor {
+                log: log.clone(),
+                drop_from_batch,
+            },
+            PermissionPolicy::new(PermissionMode::ReadOnly)
+                .with_tool_requirement("read", PermissionMode::ReadOnly)
+                .with_tool_requirement("write", PermissionMode::ReadOnly)
+                .with_tool_requirement("blocked", PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go", None).expect("tool loop succeeds");
+        let results = summary
+            .tool_results
+            .iter()
+            .map(|message| match &message.blocks[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => (tool_use_id.clone(), output.clone(), *is_error),
+                other => panic!("expected a tool result, got {other:?}"),
+            })
+            .collect();
+        let log = log.borrow().clone();
+        (log, results)
+    }
+
+    #[test]
+    fn consecutive_safe_calls_are_batched_and_an_unsafe_call_splits_the_run() {
+        let (log, results) = run_scripted_batch(
+            vec![
+                ("r1", "read"),
+                ("r2", "read"),
+                ("w1", "write"),
+                ("r3", "read"),
+                ("r4", "read"),
+                ("r5", "read"),
+            ],
+            0,
+        );
+        assert_eq!(log, vec!["batch:r1,r2", "one:w1", "batch:r3,r4,r5"]);
+        let ids: Vec<&str> = results.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "w1", "r3", "r4", "r5"]);
+        for (id, output, is_error) in &results {
+            assert_eq!(output, &format!("out:{id}-input"));
+            assert!(!is_error);
+        }
+    }
+
+    #[test]
+    fn a_lone_safe_call_is_not_batched() {
+        let (log, _) = run_scripted_batch(vec![("w1", "write"), ("r1", "read")], 0);
+        assert_eq!(log, vec!["one:w1", "one:r1"]);
+    }
+
+    #[test]
+    fn a_denied_call_keeps_its_place_and_is_left_out_of_the_batch() {
+        let (log, results) =
+            run_scripted_batch(vec![("r1", "read"), ("b1", "blocked"), ("r2", "read")], 0);
+        assert_eq!(log, vec!["batch:r1,r2"]);
+        let summary: Vec<(&str, bool)> = results
+            .iter()
+            .map(|(id, _, is_error)| (id.as_str(), *is_error))
+            .collect();
+        assert_eq!(summary, vec![("r1", false), ("b1", true), ("r2", false)]);
+        assert_eq!(
+            results[2].1, "out:r2-input",
+            "r2 must not receive b1's slot"
+        );
+    }
+
+    #[test]
+    fn a_short_batch_result_fails_the_missing_calls_instead_of_shifting() {
+        let (_, results) =
+            run_scripted_batch(vec![("r1", "read"), ("r2", "read"), ("r3", "read")], 1);
+        assert_eq!(
+            results[0],
+            ("r1".to_string(), "out:r1-input".to_string(), false)
+        );
+        assert_eq!(
+            results[1],
+            ("r2".to_string(), "out:r2-input".to_string(), false)
+        );
+        assert!(results[2].2, "the call with no result must be an error");
+        assert!(results[2].1.contains("no result"));
     }
 
     #[test]

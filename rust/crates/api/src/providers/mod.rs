@@ -492,7 +492,7 @@ pub fn provider_diagnostics_for_request(request: &MessageRequest) -> Vec<Provide
                 "Model `{}` requires assistant thinking history to be echoed as `reasoning_content`.",
                 request.model
             ),
-            action: "Keep prior assistant Thinking blocks in history; the OpenAI-compatible serializer will emit `reasoning_content` for DeepSeek V4 models.".to_string(),
+            action: "Keep prior assistant Thinking blocks in history; the OpenAI-compatible serializer will emit `reasoning_content` for DeepSeek V4 and Kimi models.".to_string(),
         });
     }
 

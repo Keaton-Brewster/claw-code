@@ -130,6 +130,9 @@ pub enum ToolChoice {
     Auto,
     Any,
     Tool { name: String },
+    /// Tools stay defined (history may hold tool calls) but the model must
+    /// answer in text.
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

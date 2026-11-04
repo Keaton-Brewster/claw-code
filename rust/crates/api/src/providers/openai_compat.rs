@@ -886,13 +886,16 @@ pub fn is_reasoning_model(model: &str) -> bool {
         || canonical.contains("thinking")
 }
 
-/// Returns true for OpenAI-compatible `DeepSeek` V4 models that require prior
-/// assistant reasoning to be echoed back as `reasoning_content` in history.
+/// Returns true for OpenAI-compatible models that expect prior assistant
+/// reasoning echoed back as `reasoning_content` in history: `DeepSeek` V4, and
+/// Moonshot's Kimi models, whose thinking variants otherwise lose their plan
+/// between tool calls. Kimi models that don't reason send no reasoning, so
+/// nothing is echoed for them. Legacy `deepseek-reasoner` rejects the field.
 #[must_use]
 pub fn model_requires_reasoning_content_in_history(model: &str) -> bool {
     let lowered = model.to_ascii_lowercase();
     let canonical = lowered.rsplit('/').next().unwrap_or(lowered.as_str());
-    canonical.starts_with("deepseek-v4")
+    canonical.starts_with("deepseek-v4") || canonical.starts_with("kimi")
 }
 
 /// Strip routing prefix (e.g., "openai/gpt-4" → "gpt-4") for the wire.
@@ -1351,6 +1354,7 @@ fn openai_tool_choice(tool_choice: &ToolChoice) -> Value {
     match tool_choice {
         ToolChoice::Auto => Value::String("auto".to_string()),
         ToolChoice::Any => Value::String("required".to_string()),
+        ToolChoice::None => Value::String("none".to_string()),
         ToolChoice::Tool { name } => json!({
             "type": "function",
             "function": { "name": name },
@@ -1668,12 +1672,15 @@ mod tests {
 
     #[test]
     fn model_requires_reasoning_content_in_history_detects_deepseek_v4_models() {
-        // Given DeepSeek V4 and non-V4 model names.
+        // Given DeepSeek V4 / Kimi and other model names.
         let positive = [
             "deepseek-v4-flash",
             "deepseek-v4-pro",
             "openai/deepseek-v4-pro",
             "deepseek/deepseek-v4-flash",
+            "Kimi-K2.7-Code",
+            "kimi-k2-thinking",
+            "kimi/kimi-k2.6",
         ];
         let negative = [
             "deepseek-reasoner",
@@ -1683,7 +1690,7 @@ mod tests {
         ];
 
         // When checking whether history reasoning_content is required.
-        // Then only DeepSeek V4 variants require it.
+        // Then only DeepSeek V4 and Kimi variants require it.
         for model in positive {
             assert!(model_requires_reasoning_content_in_history(model));
         }
@@ -1959,6 +1966,9 @@ mod tests {
     #[test]
     fn tool_choice_translation_supports_required_function() {
         assert_eq!(openai_tool_choice(&ToolChoice::Any), json!("required"));
+        assert_eq!(openai_tool_choice(&ToolChoice::None), json!("none"));
+        // Anthropic takes the serde form.
+        assert_eq!(serde_json::to_value(ToolChoice::None).unwrap(), json!({"type": "none"}));
         assert_eq!(
             openai_tool_choice(&ToolChoice::Tool {
                 name: "weather".to_string(),

@@ -3,7 +3,14 @@ use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 const COMPACT_CONTINUATION_PREAMBLE: &str =
     "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
 const COMPACT_RECENT_MESSAGES_NOTE: &str = "Recent messages are preserved verbatim.";
-const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
+// Not "without asking the user any further questions": that line suits a CLI
+// resuming after a context reset, but compaction also runs mid-turn in an
+// interactive agent, where it told the model not to ask about a request the
+// summary had cut short.
+const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the task from where it left off. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
+/// The user's own requests are kept whole up to this, not cut to a snippet:
+/// a request cut at 160 chars lost what was being asked for.
+const USER_REQUEST_MAX_CHARS: usize = 4_000;
 
 /// Thresholds controlling when and how a session is compacted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +101,20 @@ pub fn get_compact_continuation_message(
 /// Compacts a session by summarizing older messages and preserving the recent tail.
 #[must_use]
 pub fn compact_session(session: &Session, config: CompactionConfig) -> CompactionResult {
+    compact_session_with_summary(session, config, None)
+}
+
+/// Like [`compact_session`], but with a summary the caller already wrote
+/// (usually by the model, which sees the whole session including any earlier
+/// summary). `None`, or a blank one, falls back to the heuristic summary. A
+/// written summary replaces any earlier one instead of being merged with it,
+/// since the model read that one as part of the session.
+#[must_use]
+pub fn compact_session_with_summary(
+    session: &Session,
+    config: CompactionConfig,
+    written_summary: Option<&str>,
+) -> CompactionResult {
     if !should_compact(session, config) {
         return CompactionResult {
             summary: String::new(),
@@ -107,7 +128,40 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
         .messages
         .first()
         .and_then(extract_existing_compacted_summary);
-    let compacted_prefix_len = usize::from(existing_summary.is_some());
+    let (compacted_prefix_len, keep_from) = compaction_bounds(session, config);
+    let removed = &session.messages[compacted_prefix_len..keep_from];
+    let preserved = session.messages[keep_from..].to_vec();
+    let summary = match written_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(written) => format!("<summary>\n{written}\n</summary>"),
+        None => merge_compact_summaries(existing_summary.as_deref(), &summarize_messages(removed)),
+    };
+    let formatted_summary = format_compact_summary(&summary);
+    let continuation = get_compact_continuation_message(&summary, true, !preserved.is_empty());
+
+    let mut compacted_messages = vec![ConversationMessage {
+        role: MessageRole::System,
+        blocks: vec![ContentBlock::Text { text: continuation }],
+        usage: None,
+    }];
+    compacted_messages.extend(preserved);
+
+    let mut compacted_session = session.clone();
+    compacted_session.messages = compacted_messages;
+    compacted_session.record_compaction(summary.clone(), removed.len());
+
+    CompactionResult {
+        summary,
+        formatted_summary,
+        compacted_session,
+        removed_message_count: removed.len(),
+    }
+}
+
+/// Where compaction cuts `session`: `(start, keep_from)`, so
+/// `messages[start..keep_from]` is replaced by the summary (`start` skips an
+/// earlier summary) and `messages[keep_from..]` is kept as is.
+fn compaction_bounds(session: &Session, config: CompactionConfig) -> (usize, usize) {
+    let compacted_prefix_len = compacted_summary_prefix_len(session);
     let raw_keep_from = session
         .messages
         .len()
@@ -156,30 +210,22 @@ pub fn compact_session(session: &Session, config: CompactionConfig) -> Compactio
         }
         k
     };
-    let removed = &session.messages[compacted_prefix_len..keep_from];
-    let preserved = session.messages[keep_from..].to_vec();
-    let summary =
-        merge_compact_summaries(existing_summary.as_deref(), &summarize_messages(removed));
-    let formatted_summary = format_compact_summary(&summary);
-    let continuation = get_compact_continuation_message(&summary, true, !preserved.is_empty());
+    (compacted_prefix_len, keep_from.max(compacted_prefix_len))
+}
 
-    let mut compacted_messages = vec![ConversationMessage {
-        role: MessageRole::System,
-        blocks: vec![ContentBlock::Text { text: continuation }],
-        usage: None,
-    }];
-    compacted_messages.extend(preserved);
-
-    let mut compacted_session = session.clone();
-    compacted_session.messages = compacted_messages;
-    compacted_session.record_compaction(summary.clone(), removed.len());
-
-    CompactionResult {
-        summary,
-        formatted_summary,
-        compacted_session,
-        removed_message_count: removed.len(),
+/// What share of the session's estimated tokens compaction would replace,
+/// in percent. The kept tail can hold most of a session (a large tool output
+/// that just arrived), and compacting then rewrites the provider's prompt
+/// cache for the whole conversation while saving almost nothing.
+#[must_use]
+pub fn compaction_removes_percent(session: &Session, config: CompactionConfig) -> usize {
+    let total = estimate_session_tokens(session);
+    if total == 0 {
+        return 0;
     }
+    let (start, keep_from) = compaction_bounds(session, config);
+    let removed: usize = session.messages[start..keep_from].iter().map(estimate_message_tokens).sum();
+    removed * 100 / total
 }
 
 fn compacted_summary_prefix_len(session: &Session) -> usize {
@@ -345,7 +391,10 @@ fn collect_recent_role_summaries(
         .rev()
         .filter_map(|message| first_text_block(message))
         .take(limit)
-        .map(|text| truncate_summary(text, 160))
+        .map(|text| {
+            let max = if role == MessageRole::User { USER_REQUEST_MAX_CHARS } else { 160 };
+            truncate_summary(text, max)
+        })
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -736,6 +785,20 @@ mod tests {
         });
         assert!(summary.ends_with('…'));
         assert!(summary.chars().count() <= 161);
+    }
+
+    /// A request is kept whole in the summary (a 160-char cut lost what was
+    /// asked), and the resume line doesn't forbid asking the user.
+    #[test]
+    fn keeps_user_requests_whole_and_allows_questions() {
+        let request = format!("Move completed tasks into the Complete bucket. {}", "detail ".repeat(60));
+        let summary = super::summarize_messages(&[
+            ConversationMessage::user_text(request.clone()),
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "On it.".to_string() }]),
+        ]);
+        assert!(summary.contains(request.trim_end()), "{summary}");
+        let continuation = get_compact_continuation_message(&summary, true, true);
+        assert!(!continuation.contains("further questions"), "{continuation}");
     }
 
     #[test]

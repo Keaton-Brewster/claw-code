@@ -107,6 +107,47 @@ pub enum InputContentBlock {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
     },
+    /// An image the user attached. Serializes in the Anthropic Messages shape
+    /// (`{"type":"image","source":{…}}`); the OpenAI-compatible path turns it
+    /// into an `image_url` part.
+    Image {
+        source: ImageSource,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImageSource {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
+impl ImageSource {
+    /// Reads a `data:<media type>;base64,<data>` URL as a base64 source, and
+    /// anything else as a URL source.
+    #[must_use]
+    pub fn from_url(url: &str) -> Self {
+        url.strip_prefix("data:")
+            .and_then(|rest| rest.split_once(";base64,"))
+            .map_or_else(
+                || Self::Url {
+                    url: url.to_string(),
+                },
+                |(media_type, data)| Self::Base64 {
+                    media_type: media_type.to_string(),
+                    data: data.to_string(),
+                },
+            )
+    }
+
+    /// The source as a URL: base64 data becomes a `data:` URL.
+    #[must_use]
+    pub fn to_url(&self) -> String {
+        match self {
+            Self::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
+            Self::Url { url } => url.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

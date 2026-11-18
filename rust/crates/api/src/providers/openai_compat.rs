@@ -1150,7 +1150,7 @@ pub fn translate_message(message: &InputMessage, model: &str) -> Vec<Value> {
                             "arguments": input.to_string(),
                         }
                     })),
-                    InputContentBlock::ToolResult { .. } => {}
+                    InputContentBlock::ToolResult { .. } | InputContentBlock::Image { .. } => {}
                 }
             }
             let include_reasoning =
@@ -1172,6 +1172,13 @@ pub fn translate_message(message: &InputMessage, model: &str) -> Vec<Value> {
                 }
                 vec![msg]
             }
+        }
+        _ if message
+            .content
+            .iter()
+            .any(|block| matches!(block, InputContentBlock::Image { .. })) =>
+        {
+            translate_multimodal_user_message(message, supports_is_error)
         }
         _ => message
             .content
@@ -1198,10 +1205,49 @@ pub fn translate_message(message: &InputMessage, model: &str) -> Vec<Value> {
                     }
                     Some(msg)
                 }
-                InputContentBlock::Thinking { .. } | InputContentBlock::ToolUse { .. } => None,
+                InputContentBlock::Thinking { .. }
+                | InputContentBlock::ToolUse { .. }
+                | InputContentBlock::Image { .. } => None,
             })
             .collect(),
     }
+}
+
+/// A user message with images: its tool results first, as `tool` messages
+/// (they answer the assistant turn just before), then one `user` message whose
+/// content is the text and `image_url` parts in their original order.
+fn translate_multimodal_user_message(message: &InputMessage, supports_is_error: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut parts = Vec::new();
+    for block in &message.content {
+        match block {
+            InputContentBlock::Text { text } => parts.push(json!({ "type": "text", "text": text })),
+            InputContentBlock::Image { source } => parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": source.to_url() },
+            })),
+            InputContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let mut msg = json!({
+                    "role": "tool",
+                    "tool_call_id": tool_use_id,
+                    "content": flatten_tool_result_content(content),
+                });
+                if supports_is_error {
+                    msg["is_error"] = json!(is_error);
+                }
+                out.push(msg);
+            }
+            InputContentBlock::Thinking { .. } | InputContentBlock::ToolUse { .. } => {}
+        }
+    }
+    if !parts.is_empty() {
+        out.push(json!({ "role": "user", "content": parts }));
+    }
+    out
 }
 
 /// Remove `role:"tool"` messages from `messages` that have no valid paired
@@ -2391,6 +2437,62 @@ mod tests {
         assert!(!super::model_rejects_is_error_field("xai/grok-3"));
         assert!(!super::model_rejects_is_error_field("qwen/qwen-plus"));
         assert!(!super::model_rejects_is_error_field("o1-mini"));
+    }
+
+    #[test]
+    fn translate_message_sends_images_as_one_multimodal_user_message() {
+        use crate::types::{ImageSource, InputContentBlock, InputMessage, ToolResultContentBlock};
+
+        let message = InputMessage {
+            role: "user".to_string(),
+            content: vec![
+                InputContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_string(),
+                    content: vec![ToolResultContentBlock::Text {
+                        text: "ok".to_string(),
+                    }],
+                    is_error: false,
+                },
+                InputContentBlock::Image {
+                    source: ImageSource::from_url("data:image/png;base64,AAAA"),
+                },
+                InputContentBlock::Text {
+                    text: "what is this?".to_string(),
+                },
+            ],
+        };
+
+        let translated = super::translate_message(&message, "gpt-4o");
+        assert_eq!(translated.len(), 2);
+        assert_eq!(translated[0]["role"], "tool");
+        assert_eq!(translated[1]["role"], "user");
+        assert_eq!(
+            translated[1]["content"],
+            json!([
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+                { "type": "text", "text": "what is this?" },
+            ])
+        );
+    }
+
+    #[test]
+    fn image_blocks_serialize_in_the_anthropic_shape() {
+        use crate::types::{ImageSource, InputContentBlock};
+
+        let block = InputContentBlock::Image {
+            source: ImageSource::from_url("data:image/jpeg;base64,BBBB"),
+        };
+        assert_eq!(
+            serde_json::to_value(&block).unwrap(),
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/jpeg", "data": "BBBB" },
+            })
+        );
+        assert_eq!(
+            ImageSource::from_url("https://x.test/a.png"),
+            ImageSource::Url { url: "https://x.test/a.png".to_string() }
+        );
     }
 
     #[test]

@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
 use crate::compact::{
-    compact_session, estimate_session_tokens, CompactionConfig, CompactionResult,
+    compact_session, compact_session_with_summary, compaction_removes_percent, estimate_session_tokens,
+    should_compact,
+    CompactionConfig, CompactionResult,
 };
 use crate::config::RuntimeFeatureConfig;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
@@ -23,6 +25,9 @@ const AUTO_COMPACTION_THRESHOLD_ENV_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_INPUT_
 /// token threshold trips long first), so this only catches the case the token
 /// check structurally cannot see — see `maybe_auto_compact`.
 const DEFAULT_RESIDENT_BYTES_THRESHOLD: usize = 8 * 1024 * 1024;
+/// Least share of the session (estimated tokens, percent) an automatic
+/// compaction must replace; below it, compacting costs more than it saves.
+const MIN_COMPACTION_REMOVES_PERCENT: usize = 30;
 
 /// Fully assembled request payload sent to the upstream model client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +67,15 @@ pub struct PromptCacheEvent {
 /// Minimal streaming API contract required by [`ConversationRuntime`].
 pub trait ApiClient {
     fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError>;
+
+    /// Write the summary for an automatic compaction of `request.messages`
+    /// (the whole session, before anything is removed). A client that sends
+    /// it as the same request it would send next, plus one instruction, reads
+    /// the conversation from the provider's prompt cache. `None` (the default)
+    /// uses the heuristic summary in `compact.rs`.
+    fn summarize_for_compaction(&mut self, _request: ApiRequest) -> Option<String> {
+        None
+    }
 }
 
 /// Trait implemented by tool dispatchers that execute model-requested tools.
@@ -197,6 +211,7 @@ pub struct ConversationRuntime<C, T> {
     hook_runner: HookRunner,
     auto_compaction_input_tokens_threshold: u32,
     auto_compaction_resident_bytes_threshold: usize,
+    compaction_preserve_recent_messages: usize,
     hook_abort_signal: HookAbortSignal,
     hook_progress_reporter: Option<Box<dyn HookProgressReporter>>,
     session_tracer: Option<SessionTracer>,
@@ -247,6 +262,7 @@ where
             hook_runner: HookRunner::from_feature_config(feature_config),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env(),
             auto_compaction_resident_bytes_threshold: DEFAULT_RESIDENT_BYTES_THRESHOLD,
+            compaction_preserve_recent_messages: CompactionConfig::default().preserve_recent_messages,
             hook_abort_signal: HookAbortSignal::default(),
             hook_progress_reporter: None,
             session_tracer: None,
@@ -262,6 +278,14 @@ where
     #[must_use]
     pub fn with_auto_compaction_input_tokens_threshold(mut self, threshold: u32) -> Self {
         self.auto_compaction_input_tokens_threshold = threshold;
+        self
+    }
+
+    /// How many of the newest messages an automatic compaction keeps verbatim
+    /// (default 4: about two tool calls).
+    #[must_use]
+    pub fn with_compaction_preserve_recent_messages(mut self, count: usize) -> Self {
+        self.compaction_preserve_recent_messages = count;
         self
     }
 
@@ -849,13 +873,28 @@ where
             return None;
         }
 
-        let result = compact_session(
-            &self.session,
-            CompactionConfig {
-                max_estimated_tokens: 0,
-                ..CompactionConfig::default()
-            },
-        );
+        let config = CompactionConfig {
+            preserve_recent_messages: self.compaction_preserve_recent_messages,
+            max_estimated_tokens: 0,
+        };
+        if !should_compact(&self.session, config) {
+            return None;
+        }
+        // Compacting rewrites the provider's prompt cache for the whole
+        // conversation (and pays for a summary), so it has to remove enough to
+        // be worth that. When the kept tail holds most of the session, e.g. a
+        // large tool output that just arrived, wait: the tail moves on with
+        // the next messages, and the check passes then.
+        if compaction_removes_percent(&self.session, config) < MIN_COMPACTION_REMOVES_PERCENT {
+            return None;
+        }
+        // The model writes the summary when the client can; it sees the whole
+        // session, so the summary covers what's removed and what came before.
+        let written = self.api_client.summarize_for_compaction(ApiRequest {
+            system_prompt: self.system_prompt.clone(),
+            messages: self.session.messages.clone(),
+        });
+        let result = compact_session_with_summary(&self.session, config, written.as_deref());
 
         if result.removed_message_count == 0 {
             return None;
@@ -2070,9 +2109,10 @@ mod tests {
 
         let mut session = Session::new();
         session.messages = vec![
-            crate::session::ConversationMessage::user_text("one"),
+            // Older messages big enough that compacting them is worth it.
+            crate::session::ConversationMessage::user_text("one ".repeat(50)),
             crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "two".to_string(),
+                text: "two ".repeat(50),
             }]),
             crate::session::ConversationMessage::user_text("three"),
             crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
@@ -2100,6 +2140,127 @@ mod tests {
             })
         );
         assert_eq!(runtime.session().messages[0].role, MessageRole::System);
+    }
+
+    /// A client that writes the summary gets the whole session (so it can
+    /// send the request it would send next) and its summary is the one kept.
+    #[test]
+    fn auto_compaction_uses_the_clients_written_summary() {
+        struct SummarizingApi {
+            seen: Option<usize>,
+        }
+        impl ApiClient for SummarizingApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 120_000,
+                        output_tokens: 4,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    }),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+            fn summarize_for_compaction(&mut self, request: ApiRequest) -> Option<String> {
+                self.seen = Some(request.messages.len());
+                Some("Decided to rename the column to new_status.".to_string())
+            }
+        }
+
+        let mut session = Session::new();
+        session.messages = vec![
+            crate::session::ConversationMessage::user_text("one"),
+            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "two".to_string(),
+            }]),
+            crate::session::ConversationMessage::user_text("three"),
+            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "four".to_string(),
+            }]),
+        ];
+
+        let mut runtime = ConversationRuntime::new(
+            session,
+            SummarizingApi { seen: None },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_compaction_preserve_recent_messages(2);
+
+        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
+
+        // 4 earlier + the prompt + the reply, all handed to the summarizer.
+        assert_eq!(runtime.api_client.seen, Some(6));
+        assert_eq!(
+            summary.auto_compaction,
+            Some(AutoCompactionEvent { removed_message_count: 4 })
+        );
+        let ContentBlock::Text { text } = &runtime.session().messages[0].blocks[0] else {
+            panic!("expected the continuation text");
+        };
+        assert!(text.contains("rename the column to new_status"), "{text}");
+        assert!(!text.contains("Scope:"), "heuristic summary leaked in: {text}");
+        assert_eq!(runtime.session().messages.len(), 3);
+    }
+
+    #[test]
+    fn auto_compaction_waits_while_the_kept_tail_holds_most_of_the_session() {
+        // Over the threshold, but almost everything is in the messages that
+        // compaction keeps (a large output that just arrived): compacting would
+        // rewrite the whole prompt cache to save a few tokens.
+        struct BigReplyApi {
+            summarized: bool,
+        }
+        impl ApiClient for BigReplyApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("x".repeat(40_000)),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 120_000,
+                        output_tokens: 10_000,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    }),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+            fn summarize_for_compaction(&mut self, _request: ApiRequest) -> Option<String> {
+                self.summarized = true;
+                Some("unused".to_string())
+            }
+        }
+
+        let mut session = Session::new();
+        session.messages = vec![
+            crate::session::ConversationMessage::user_text("one"),
+            crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "two".to_string(),
+            }]),
+        ];
+        let mut runtime = ConversationRuntime::new(
+            session,
+            BigReplyApi { summarized: false },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_compaction_preserve_recent_messages(2);
+
+        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
+
+        assert_eq!(summary.auto_compaction, None);
+        assert!(!runtime.api_client.summarized, "no summary is paid for");
+        assert_eq!(runtime.session().messages.len(), 4);
     }
 
     #[test]

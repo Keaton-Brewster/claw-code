@@ -5,9 +5,8 @@ use serde_json::{Map, Value};
 use telemetry::SessionTracer;
 
 use crate::compact::{
-    compact_session, compact_session_with_summary, compaction_removes_percent, estimate_session_tokens,
-    should_compact,
-    CompactionConfig, CompactionResult,
+    compact_session, compact_session_with_summary, compaction_removes_percent,
+    estimate_session_tokens, should_compact, CompactionConfig, CompactionResult,
 };
 use crate::config::RuntimeFeatureConfig;
 use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
@@ -115,6 +114,16 @@ pub trait ToolExecutor {
             .iter()
             .map(|call| self.execute_with_id(&call.tool_use_id, &call.tool_name, &call.input))
             .collect()
+    }
+
+    /// Text the user sent while the turn was running, for the model to read
+    /// before its next request. Asked once after each round that ran tools;
+    /// the text goes into the session as a user message of its own, after
+    /// that round's tool results. It is never folded into a tool result, so
+    /// nothing a tool returns can pass itself off as the user. `None` (the
+    /// default) adds nothing; empty or whitespace-only text is ignored.
+    fn pending_user_input(&mut self) -> Option<String> {
+        None
     }
 }
 
@@ -262,7 +271,8 @@ where
             hook_runner: HookRunner::from_feature_config(feature_config),
             auto_compaction_input_tokens_threshold: auto_compaction_threshold_from_env(),
             auto_compaction_resident_bytes_threshold: DEFAULT_RESIDENT_BYTES_THRESHOLD,
-            compaction_preserve_recent_messages: CompactionConfig::default().preserve_recent_messages,
+            compaction_preserve_recent_messages: CompactionConfig::default()
+                .preserve_recent_messages,
             hook_abort_signal: HookAbortSignal::default(),
             hook_progress_reporter: None,
             session_tracer: None,
@@ -738,6 +748,17 @@ where
                         self.push_tool_result(iterations, result_message, &mut tool_results)?;
                     }
                 }
+            }
+
+            // Something the user sent mid-turn: the next request carries it.
+            if let Some(text) = self
+                .tool_executor
+                .pending_user_input()
+                .filter(|text| !text.trim().is_empty())
+            {
+                self.session
+                    .push_user_text(text)
+                    .map_err(|error| RuntimeError::new(error.to_string()))?;
             }
 
             // Check for compaction at the end of every iteration, not just once
@@ -1672,6 +1693,131 @@ mod tests {
         );
     }
 
+    /// One tool call, then a reply; keeps each request's messages.
+    struct OneToolThenReplyApiClient {
+        requests: std::rc::Rc<std::cell::RefCell<Vec<Vec<ConversationMessage>>>>,
+    }
+
+    impl ApiClient for OneToolThenReplyApiClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let mut requests = self.requests.borrow_mut();
+            requests.push(request.messages);
+            if requests.len() == 1 {
+                return Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "call-1".to_string(),
+                        name: "echo".to_string(),
+                        input: "x".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            Ok(vec![
+                AssistantEvent::TextDelta("done".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    /// Echoes each call; hands out `inbox` one entry per `pending_user_input`.
+    struct InboxExecutor {
+        inbox: Vec<Option<String>>,
+        asked: usize,
+    }
+
+    impl ToolExecutor for InboxExecutor {
+        fn execute(&mut self, _tool_name: &str, input: &str) -> Result<String, ToolError> {
+            Ok(input.to_string())
+        }
+
+        fn pending_user_input(&mut self) -> Option<String> {
+            self.asked += 1;
+            if self.inbox.is_empty() {
+                None
+            } else {
+                self.inbox.remove(0)
+            }
+        }
+    }
+
+    #[test]
+    fn user_input_sent_mid_turn_follows_the_tool_results_as_a_user_message() {
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolThenReplyApiClient {
+                requests: requests.clone(),
+            },
+            InboxExecutor {
+                inbox: vec![Some("only this year's contacts".to_string())],
+                asked: 0,
+            },
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        runtime.run_turn("go", None).expect("turn succeeds");
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1];
+        let tool_result_at = second
+            .iter()
+            .position(|m| {
+                m.blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            })
+            .expect("tool result sent");
+        let last = second.last().expect("messages");
+        assert_eq!(last.role, MessageRole::User);
+        assert_eq!(
+            last.blocks,
+            vec![ContentBlock::Text {
+                text: "only this year's contacts".to_string()
+            }]
+        );
+        assert_eq!(tool_result_at, second.len() - 2);
+        // Kept in the session, so the turn's history has it in place.
+        assert!(runtime
+            .session()
+            .messages
+            .iter()
+            .any(|m| m.role == MessageRole::User
+                && m.blocks
+                    == vec![ContentBlock::Text {
+                        text: "only this year's contacts".to_string()
+                    }]));
+    }
+
+    #[test]
+    fn pending_user_input_is_asked_only_after_rounds_that_ran_tools_and_blank_text_is_ignored() {
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolThenReplyApiClient {
+                requests: requests.clone(),
+            },
+            InboxExecutor {
+                inbox: vec![Some("  \n".to_string())],
+                asked: 0,
+            },
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        runtime.run_turn("go", None).expect("turn succeeds");
+
+        // One tool round, then the final reply: asked once, not after the reply.
+        assert_eq!(runtime.tool_executor.asked, 1);
+        let requests = requests.borrow();
+        let last = requests[1].last().expect("messages");
+        assert!(last
+            .blocks
+            .iter()
+            .all(|b| matches!(b, ContentBlock::ToolResult { .. })));
+    }
+
     /// Replays a fixed batch of tool calls once, then ends the turn.
     struct ScriptedCallsApiClient {
         calls: Vec<(&'static str, &'static str)>,
@@ -2193,19 +2339,26 @@ mod tests {
         .with_auto_compaction_input_tokens_threshold(100_000)
         .with_compaction_preserve_recent_messages(2);
 
-        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
 
         // 4 earlier + the prompt + the reply, all handed to the summarizer.
         assert_eq!(runtime.api_client.seen, Some(6));
         assert_eq!(
             summary.auto_compaction,
-            Some(AutoCompactionEvent { removed_message_count: 4 })
+            Some(AutoCompactionEvent {
+                removed_message_count: 4
+            })
         );
         let ContentBlock::Text { text } = &runtime.session().messages[0].blocks[0] else {
             panic!("expected the continuation text");
         };
         assert!(text.contains("rename the column to new_status"), "{text}");
-        assert!(!text.contains("Scope:"), "heuristic summary leaked in: {text}");
+        assert!(
+            !text.contains("Scope:"),
+            "heuristic summary leaked in: {text}"
+        );
         assert_eq!(runtime.session().messages.len(), 3);
     }
 
@@ -2256,7 +2409,9 @@ mod tests {
         .with_auto_compaction_input_tokens_threshold(100_000)
         .with_compaction_preserve_recent_messages(2);
 
-        let summary = runtime.run_turn("trigger", None).expect("turn should succeed");
+        let summary = runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
 
         assert_eq!(summary.auto_compaction, None);
         assert!(!runtime.api_client.summarized, "no summary is paid for");
